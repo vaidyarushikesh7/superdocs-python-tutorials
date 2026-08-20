@@ -1,0 +1,204 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Fifty page documents: uploading, editing and exporting without falling over</title>
+<meta name="description" content="Real file sizes, pre-signed uploads, compact responses, and four failures handled.">
+<link rel="stylesheet" href="../style.css">
+</head><body><div class="wrap">
+<header class="site"><a href="../">Rushikesh Vaidya</a><span>Writing</span></header>
+<h1>Fifty page documents: uploading, editing and exporting without falling over</h1><p class='lede'>Real file sizes, pre-signed uploads, compact responses, and four failures handled.</p><p><strong>Part three of three. Real file sizes, the pre-signed upload path, compact
+responses, and four failures with the handling each one needs.</strong></p>
+<p>Parts [one]../part-1/ and [two]../part-2/ used a two
+page contract. That size hides every problem worth writing about. This part uses
+a fifty five page tender response with compliance tables, which is an ordinary
+document in the world where people actually need this.</p>
+<h2>Prerequisites</h2>
+<p>Python 3.10 or newer, <code>SUPERDOCS_API_KEY</code> set, and the big sample:</p>
+<pre><code class="language-bash">python3 sample/make_samples.py --big 55
+</code></pre>
+<p>That writes <code>sample/tender-response.html</code>, roughly 183 KB of invented bid
+response: 79 numbered sections, compliance tables every fifth section, no real
+company anywhere in it.</p>
+<h2>First, get a real .docx to work with</h2>
+<p>Uploading HTML that pretends to be a Word file teaches you nothing. Turn the
+sample into a genuine .docx first, using the export endpoint, which is free:</p>
+<pre><code class="language-python">payload = client.export(html=big_html, fmt=&quot;docx&quot;, filename=&quot;tender-response.docx&quot;)
+save_export(payload, &quot;sample/tender-response.docx&quot;)
+</code></pre>
+<p>Now there is a real Word file on disk to push through the pipeline.</p>
+<h2>Pages and bytes are two different problems</h2>
+<p>Here is the number that surprised me: fifty five pages of text is a <strong>0.04 MB</strong>
+.docx. Word compresses text extremely well.</p>
+<p>So the size question splits in two, and conflating them is how people pick the
+wrong upload path:</p>
+<ul>
+<li><strong>Byte count decides how the file gets in.</strong> A text-only fifty page document
+  goes inline happily. The same fifty pages with scanned appendices is 30 MB and
+  cannot.</li>
+<li><strong>Page count decides what the edit costs you</strong>, in time, in operations and in
+  the tokens the response spends.</li>
+</ul>
+<p>Only one of those is visible in a page count, and it is not the one that breaks
+your upload.</p>
+<h2>Choosing an upload path</h2>
+<pre><code class="language-python">INLINE_UPLOAD_LIMIT_BYTES = 20 * 1024 * 1024
+
+if size &lt;= INLINE_UPLOAD_LIMIT_BYTES:
+    client.upload_base64(path.name, path.read_bytes(), session_id=session_id)
+else:
+    # pre-signed flow
+</code></pre>
+<p>Where that 20 MB comes from, since the endpoint documents 50 MB: base64 inflates
+a file by about a third, and the hosted gateway rejects any request body over
+roughly 32 MB before the API ever sees it. So a 25 MB file becomes a 33 MB body
+and dies at the front door. The API's own limit never gets a say.</p>
+<p>The failure mode is the reason to guard it rather than discover it. The gateway
+answers with <strong>HTML</strong>, not JSON, so your client raises a JSON decode error on a
+page of markup and tells you nothing about size at all.</p>
+<pre><code class="language-python">if exc.code == 413 or (exc.code &gt;= 400 and raw.lstrip().startswith(&quot;&lt;&quot;)):
+    raise PayloadTooLarge(
+        f&quot;{path} refused before the API saw it ({exc.code}). &quot;
+        &quot;The body was too large for the gateway. Use the pre-signed upload flow.&quot;)
+</code></pre>
+<p>An HTML body on an API error means something in front of the API answered. That
+is a useful signal in any stack, not just this one.</p>
+<h2>The pre-signed path</h2>
+<p>Three calls, and the file never passes through your process memory or an agent's
+context window:</p>
+<pre><code class="language-python">ticket = client.request_upload_url(name, DOCX_TYPE, size_bytes)   # POST /v1/uploads
+client.put_bytes(ticket[&quot;upload_url&quot;], data, DOCX_TYPE)           # PUT straight to storage
+parsed = client.process_upload(ticket[&quot;upload_id&quot;], session_id, name)
+</code></pre>
+<p>Real output:</p>
+<pre><code>upload    tender-response.docx is 0.04 MB, inline limit is 21 MB
+upload    ticket 31312e09452945d59c1d50859788f396, PUT url valid 300s
+upload    bytes are in storage, 2.3s, and never went through the API
+parsed    412 chunks via the presigned path, parsing is not billable
+</code></pre>
+<p><strong>412 chunks.</strong> Every paragraph, heading, table, row and cell got an addressable
+ID. That is what makes "replace the body of the data protection section" a
+targeted edit rather than a rewrite of the file.</p>
+<p>Two things to hold on to: the PUT URL is valid for <strong>300 seconds</strong>, so request it
+when you are ready to send, not at the top of your script. And parsing is <strong>not
+billable</strong>. You pay when the AI edits, not when you load.</p>
+<h2>Compact mode, or how not to burn your context</h2>
+<p>By default the response carries the whole updated document. On a 183 KB document
+that is most of a context window, per turn.</p>
+<pre><code class="language-python">job_id = client.chat_async(session_id=session_id, message=EDIT,
+                           response_mode=&quot;compact&quot;)
+</code></pre>
+<pre><code>edit      done, 1 operation, 4 section diff(s) returned
+edit      response carried 5,164 chars of diffs instead of the whole document
+</code></pre>
+<p>5 KB instead of 183 KB, for the same edit. On any document past about twenty
+pages this should be your default, and if you need to read a section you ask for
+it in plain language rather than pulling the document back.</p>
+<h3>One result worth reading carefully</h3>
+<p>I asked it to rewrite the "Data protection" section. It reported <strong>four</strong> edits.</p>
+<p>That is correct, not a bug: my generated sample cycles through twenty section
+titles four times, so there are four sections called Data protection and it
+edited all of them. But it is the exact shape of an expensive mistake. If your
+document has repeated headings, addressing sections <strong>by title</strong> is ambiguous.
+The chunk IDs exist for precisely this, and the fix is to name the chunk, not the
+title.</p>
+<h2>Getting large files back out</h2>
+<p><code>POST /v1/downloads</code> returns a signed URL valid for fifteen minutes, and streams
+to disk without holding the file in memory:</p>
+<pre><code class="language-python">ticket = client.download_url(session_id, fmt=&quot;pdf&quot;, filename=&quot;tender.pdf&quot;)
+client.save_from_url(ticket[&quot;download_url&quot;], &quot;out/tender.pdf&quot;)
+</code></pre>
+<pre><code>export    tender-response.edited.docx 0.04 MB, link valid 900s
+export    tender-response.edited.pdf 0.40 MB, link valid 900s
+export    tender-response.edited.txt 0.18 MB, link valid 900s
+</code></pre>
+<p>When a document is too large to render inside one request, there is an email
+fallback that runs in the background and mails a link:</p>
+<pre><code class="language-python">except SuperDocsError:
+    client.request_export_by_email(session_id, fmt=fmt, filename=name)
+</code></pre>
+<p>Wire the fallback even if you never hit it. It is four lines, and the alternative
+is a pipeline that stops dead on the biggest document a user owns, which is
+always the one that matters.</p>
+<h2>The four failures, and what each one needs</h2>
+<p>These are not hypotheticals. Every one of them happened while writing this, and
+<code>--demo-failures</code> triggers all of them on purpose:</p>
+<pre><code class="language-bash">python3 part3_files_export/large_documents.py --demo-failures
+</code></pre>
+<h3>1. Processing an upload whose bytes never arrived</h3>
+<pre><code>handled: /v1/uploads/5e72fcd5.../process -&gt; 404 Upload 5e72fcd5... not found in
+cloud storage. It may have expired (uploads are auto-deleted after 24 hours) or
+never been completed.
+</code></pre>
+<p>An excellent error message, and the right handling is to re-request a ticket and
+PUT again rather than retrying <code>process</code>, which will keep saying the same thing.</p>
+<h3>2. A pre-signed PUT that does not match its ticket</h3>
+<pre><code>handled: PUT failed: 403. The pre-signed URL lasts five minutes and is bound to
+the content type and size you declared. Ask for a fresh one.
+&lt;Error&gt;&lt;Code&gt;SignatureDoesNotMatch&lt;/Code&gt;...
+</code></pre>
+<p>The signature covers what you declared. Send a different content type or a
+different length and storage refuses it. Note this error comes from Google Cloud
+Storage as XML, not from SuperDocs as JSON, so a client that assumes JSON on
+every error will crash while handling the error.</p>
+<h3>3. An inline upload that is too large to inline</h3>
+<pre><code>handled before a single byte left the process: too-big.docx is 21.0 MB. Base64
+would push the request past the ~32 MB gateway cap. Use upload_via_url instead.
+</code></pre>
+<p>The cheapest failure is the one that never leaves your machine.</p>
+<h3>4. A long edit that pauses to ask whether to continue</h3>
+<p>Large multi-section edits can run out of their step budget and stop, waiting.
+This looks exactly like the approval pause from part two and is answered by a
+completely different endpoint:</p>
+<pre><code class="language-python">if meta.get(&quot;awaiting_kind&quot;) == &quot;continue_prompt&quot;:
+    client.continue_job(session_id, job_id, keep_going=True)   # fresh budget
+else:
+    ...  # this is a change approval, see part two
+</code></pre>
+<p>Check <code>metadata.awaiting_kind</code> before you decide which call to make. Sending an
+approval to a continue prompt does nothing, and your job sits there until your
+timeout fires.</p>
+<p>And the timeout is the last piece: on a long document a job can sit at 99 percent
+for minutes. A quiet job is a working job. Give <code>wait_for_job</code> a generous
+<code>max_wait</code> and, when it expires, say the true thing:</p>
+<pre><code class="language-python">raise SuperDocsError(
+    f&quot;job {job_id} still {status} after {int(max_wait)}s. &quot;
+    &quot;It keeps running server side; poll it again rather than starting another.&quot;)
+</code></pre>
+<p>Starting another is how you pay twice for one edit.</p>
+<h2>Run the whole thing</h2>
+<pre><code class="language-bash">python3 sample/make_samples.py --big 55
+python3 part3_files_export/large_documents.py            # inline, since it is small
+python3 part3_files_export/large_documents.py --presigned # force the large file path
+python3 part3_files_export/large_documents.py --demo-failures
+</code></pre>
+<p>One operation for the edit, everything else free. You end with a fifty five page
+tender response edited in one targeted place and exported to .docx, .pdf and
+.txt, plus a verification step that reads the exported text back and confirms the
+new wording is actually in it.</p>
+<p>Because that is the through line of all three parts: the API telling you it
+worked, and the document being right, are two different claims. Check the second
+one.</p>
+<h2>Where to go next</h2>
+<ul>
+<li><strong>The MCP server</strong>, if your editor or agent should hold this instead of your
+  script.</li>
+<li><strong>Multi-document sessions</strong>, for the case every bid team has: one master
+  response and twelve variants of it.</li>
+<li><strong>Attachments</strong>, uploaded as read-only reference material the AI can consult
+  while editing, which is how you get last year's winning bid to inform this
+  year's without pasting it in.</li>
+</ul>
+<p>All three are in the docs at <a href="https://docs.superdocs.app">docs.superdocs.app</a>.</p>
+<h2>The full series</h2>
+<ol>
+<li>[Editing a Word document from Python without touching the formatting]../part-1/</li>
+<li>[Putting a human in front of every AI edit]../part-2/</li>
+<li>Fifty page documents: uploading, editing and exporting without falling over</li>
+</ol>
+<p>Code for all three:
+<a href="https://github.com/vaidyarushikesh7/superdocs-python-tutorials">github.com/vaidyarushikesh7/superdocs-python-tutorials</a></p>
+<hr />
+<p><em>Written by Rushikesh Vaidya as part of the SuperDocs Round 2 task. Every command
+and every error message above came from a real run against the live API.</em></p><div class="nav"><a href="../part-2/">Previous: Putting a human in front of every AI edit...</a><a href="../">Back to the series</a></div>
+<footer>Written by Rushikesh Vaidya, August 2026. Code:
+<a href="https://github.com/vaidyarushikesh7/superdocs-python-tutorials">github.com/vaidyarushikesh7/superdocs-python-tutorials</a></footer>
+</div></body></html>

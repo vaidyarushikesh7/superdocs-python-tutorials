@@ -12,6 +12,8 @@ build: a three part tutorial series in one stack).
 | [2. Human review before changes apply](tutorials/part-2-review-gate.md) | An approval gate: the AI proposes with diffs, a person approves or denies, denials never land | 1 to 2 operations |
 | [3. File handling and export at real sizes](tutorials/part-3-files-and-export.md) | A 55 page tender response uploaded, edited by chunk, exported to docx, pdf and txt, with four failures handled | 1 operation |
 
+**Read the series:** https://rushikesh-writing.pages.dev
+
 ## Quick start
 
 ```bash
